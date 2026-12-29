@@ -1,0 +1,207 @@
+name: CREEP CLIENT Windows Installer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - 'CREEP_CLIENT_DISCORD_RPC_OFFLINE_ACCOUNT_PATCH.zip'
+      - '.github/workflows/creep-client-installer.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: creep-client-installer-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-x64:
+    name: Build CREEP CLIENT Setup.exe
+    runs-on: windows-2022
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract uploaded CREEP CLIENT source
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:GITHUB_WORKSPACE 'CREEP_CLIENT_DISCORD_RPC_OFFLINE_ACCOUNT_PATCH.zip'
+          if (-not (Test-Path $archive)) { throw "Source archive not found: $archive" }
+
+          $extract = Join-Path $env:RUNNER_TEMP 'creep-client-source'
+          Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
+          $project = Join-Path $extract 'PrismLauncher-develop'
+          if (-not (Test-Path (Join-Path $project 'CMakeLists.txt'))) {
+            throw 'Archive layout is unexpected: PrismLauncher-develop/CMakeLists.txt is missing.'
+          }
+
+          Get-ChildItem -LiteralPath $project -Force | Copy-Item -Destination $env:GITHUB_WORKSPACE -Recurse -Force
+          if (-not (Test-Path 'CMakeLists.txt')) { throw 'Source extraction did not populate the repository workspace.' }
+          Write-Host 'Source archive extracted successfully.'
+
+      - name: Configure MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Qt 6.8.3
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          modules: 'qtnetworkauth qtimageformats qtsvg'
+          cache: true
+
+      - name: Install CMake, Ninja and Inno Setup
+        shell: pwsh
+        run: |
+          choco install cmake ninja innosetup --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'Build tools installation failed.' }
+          cmake --version
+          ninja --version
+
+      - name: Bootstrap vcpkg and libnbtplusplus
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'cmake/vcpkg/scripts/buildsystems/vcpkg.cmake')) {
+            git clone --depth 1 https://github.com/microsoft/vcpkg.git cmake/vcpkg
+          }
+          & .\cmake\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed.' }
+
+          if (-not (Test-Path 'libraries/libnbtplusplus/CMakeLists.txt')) {
+            New-Item -ItemType Directory -Force -Path libraries | Out-Null
+            git clone --depth 1 https://github.com/PrismLauncher/libnbtplusplus.git libraries/libnbtplusplus
+          }
+
+      - name: Apply Windows source compatibility fixes
+        shell: pwsh
+        run: |
+          $archiveFile = 'launcher/archive/ArchiveWriter.cpp'
+          if (-not (Test-Path $archiveFile)) { throw "Missing source file: $archiveFile" }
+          $source = Get-Content -LiteralPath $archiveFile -Raw
+          $old = '.arg(err.message())'
+          $count = ([regex]::Matches($source, [regex]::Escape($old))).Count
+          if ($count -eq 2) {
+            $source = $source.Replace($old, '.arg(QString::fromStdString(err.message()))')
+            Set-Content -LiteralPath $archiveFile -Value $source -NoNewline -Encoding utf8
+          } elseif ($count -ne 0) {
+            throw "Unexpected ArchiveWriter conversion count: $count"
+          }
+
+          $mainFile = 'launcher/main.cpp'
+          if (-not (Test-Path $mainFile)) { throw "Missing source file: $mainFile" }
+          $main = Get-Content -LiteralPath $mainFile -Raw
+          $resourceOld = 'Q_INIT_RESOURCE(prismlauncher);'
+          $resourceCount = ([regex]::Matches($main, [regex]::Escape($resourceOld))).Count
+          if ($resourceCount -eq 1) {
+            $main = $main.Replace($resourceOld, 'Q_INIT_RESOURCE(creepclient);')
+            Set-Content -LiteralPath $mainFile -Value $main -NoNewline -Encoding utf8
+          } elseif ($resourceCount -ne 0) {
+            throw "Unexpected Qt resource initializer count: $resourceCount"
+          }
+          Write-Host 'Compatibility checks completed.'
+
+      - name: Configure CREEP CLIENT
+        shell: pwsh
+        env:
+          MSA_CLIENT_ID: ${{ secrets.MSA_CLIENT_ID }}
+        run: |
+          $toolchain = Join-Path $env:GITHUB_WORKSPACE 'cmake/vcpkg/scripts/buildsystems/vcpkg.cmake'
+          if (-not (Test-Path $toolchain)) { throw 'vcpkg CMake toolchain was not found.' }
+
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_TOOLCHAIN_FILE=$toolchain" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DVCPKG_HOST_TRIPLET=x64-windows `
+            "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR" `
+            -DLauncher_BUILD_PLATFORM=creepclient `
+            -DLauncher_ENABLE_JAVA_DOWNLOADER=ON `
+            "-DLauncher_MSA_CLIENT_ID=$env:MSA_CLIENT_ID" `
+            -DLauncher_CURSEFORGE_API_KEY= `
+            -DLauncher_IMGUR_CLIENT_ID= `
+            -DENABLE_LTO=OFF `
+            -DBUILD_TESTING=OFF
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configuration failed.' }
+
+      - name: Compile CREEP CLIENT
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'C++ compilation failed.' }
+
+      - name: Install application files
+        shell: pwsh
+        run: |
+          cmake --install build --config Release --prefix dist
+          if ($LASTEXITCODE -ne 0) { throw 'CMake install failed.' }
+          cmake --install build --config Release --prefix dist --component bundle
+          if ($LASTEXITCODE -ne 0) { throw 'CMake bundle install failed.' }
+          cmake --install build --config Release --prefix dist --component portable
+          if ($LASTEXITCODE -ne 0) { throw 'CMake portable install failed.' }
+
+          if (-not (Test-Path 'dist/creepclient.exe')) {
+            $built = Get-ChildItem build -Filter creepclient.exe -Recurse | Select-Object -First 1
+            if ($built) {
+              New-Item -ItemType Directory -Force -Path dist | Out-Null
+              Copy-Item $built.FullName 'dist/creepclient.exe' -Force
+            }
+          }
+          if (-not (Test-Path 'dist/creepclient.exe')) {
+            Get-ChildItem build -Filter '*.exe' -Recurse | Select-Object FullName
+            throw 'creepclient.exe was not produced.'
+          }
+
+      - name: Deploy Qt runtime
+        shell: pwsh
+        run: |
+          $windeploy = Get-Command windeployqt.exe -ErrorAction SilentlyContinue
+          if (-not $windeploy) { throw 'windeployqt.exe was not found on PATH.' }
+          & $windeploy.Source --release --compiler-runtime --no-translations 'dist/creepclient.exe'
+          if ($LASTEXITCODE -ne 0) { throw 'Qt runtime deployment failed.' }
+
+      - name: Add Microsoft Visual C++ runtime installer
+        shell: pwsh
+        run: |
+          curl.exe -fL --retry 3 --retry-delay 2 --output dist/vc_redist.x64.exe https://aka.ms/vs/17/release/vc_redist.x64.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Visual C++ runtime download failed.' }
+
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $iscc = @(
+            'C:\Program Files (x86)\Inno Setup 7\ISCC.exe',
+            'C:\Program Files\Inno Setup 7\ISCC.exe',
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw 'Inno Setup compiler was not found.' }
+          & $iscc 'installer\CREEP_CLIENT.iss'
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup packaging failed.' }
+
+          $setup = Get-ChildItem release -Filter 'CREEP_CLIENT_Setup_*.exe' | Select-Object -First 1
+          if (-not $setup) { throw 'Installer EXE was not created.' }
+          Copy-Item $setup.FullName 'release\CREEP_CLIENT_Setup.exe' -Force
+          Write-Host "Created installer: $($setup.FullName)"
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: CREEP_CLIENT_Windows_Installer
+          path: release/CREEP_CLIENT_Setup.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload portable application
+        uses: actions/upload-artifact@v4
+        with:
+          name: CREEP_CLIENT_Portable
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
