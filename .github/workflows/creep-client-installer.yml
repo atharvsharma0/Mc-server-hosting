@@ -54,7 +54,7 @@ jobs:
           host: windows
           target: desktop
           arch: win64_msvc2022_64
-          modules: 'qtnetworkauth qtimageformats qtsvg'
+          modules: 'qtnetworkauth qtimageformats'
           cache: true
 
       - name: Install CMake, Ninja and Inno Setup
